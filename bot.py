@@ -4,7 +4,7 @@ from ta.momentum import RSIIndicator
 from ta.trend import EMAIndicator
 
 # Telegram डिटेल्स (टोकन सुरक्षित ठिकाणी किंवा Environment Variables मध्ये ठेवा)
-TELEGRAM_TOKEN = "8656577007"
+TELEGRAM_TOKEN = "8656577007:AAG-88xWvn-3kXwk8cTeoHHWC7WtJ_eDAys"
 TELEGRAM_CHAT_ID = "8678438898"
 
 
