@@ -1,16 +1,16 @@
+import os
 import pandas as pd
 import requests
 from ta.momentum import RSIIndicator
 from ta.trend import EMAIndicator
 
-# Telegram डिटेल्स (टोकन सुरक्षित ठिकाणी किंवा Environment Variables मध्ये ठेवा)
-TELEGRAM_TOKEN = "8656577007:AAG-88xWvn-3kXwk8cTeoHHWC7WtJ_eDAys"
-TELEGRAM_CHAT_ID = "8678438898"
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
-def send_telegram_message(message):
+def send_telegram_message(message: str):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-        print("Telegram configuration missing.")
+        print("Telegram configuration missing (check GitHub Secrets).")
         return
 
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -19,60 +19,77 @@ def send_telegram_message(message):
         "text": message,
         "parse_mode": "Markdown",
     }
+
     try:
-        requests.post(url, data=payload)
+        resp = requests.post(url, data=payload, timeout=15)
+        print(f"Telegram status: {resp.status_code} | body: {resp.text}")
+
+        # Markdown एरर (400) आल्यास साध्या मजकुरात पुन्हा प्रयत्न
+        if resp.status_code == 400:
+            fallback_payload = {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message.replace("*", ""),
+            }
+            resp2 = requests.post(url, data=fallback_payload, timeout=15)
+            print(f"Telegram fallback status: {resp2.status_code} | body: {resp2.text}")
     except Exception as e:
         print(f"Telegram Error: {e}")
 
 
 def analyze_crypto(coin_id="bitcoin", symbol="BTC"):
-    # १. डेटा ३० दिवसांचा घेतला (अचूक कॅल्क्युलेशनसाठी)
-    url = f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart?vs_currency=usd&days=30&interval=daily"
+    url = (
+        f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
+        f"?vs_currency=usd&days=30&interval=daily"
+    )
     headers = {"User-Agent": "Mozilla/5.0"}
 
     try:
-        response = requests.get(url, headers=headers).json()
-        if "prices" not in response:
-            print(f"Data fetch error for {symbol}")
+        resp = requests.get(url, headers=headers, timeout=20)
+        print(f"CoinGecko {symbol} status: {resp.status_code}")
+        data = resp.json()
+        if "prices" not in data or not data["prices"]:
+            print(f"Data fetch error for {symbol}: {data}")
             return
     except Exception as e:
-        print(f"API Request failed: {e}")
+        print(f"API Request failed ({symbol}): {e}")
         return
 
-    prices = [item[1] for item in response["prices"]]
+    prices = [item[1] for item in data["prices"]]
     df = pd.DataFrame(prices, columns=["close"])
 
-    # २. RSI कॅल्क्युलेशन
-    rsi_calc = RSIIndicator(close=df["close"], window=14)
-    df["RSI"] = rsi_calc.rsi()
+    if len(df) < 15:
+        print(f"Not enough price points for {symbol}")
+        return
 
-    # ३. EMA (Trend Direction) कॅल्क्युलेशन
-    ema_calc = EMAIndicator(close=df["close"], window=9)
-    df["EMA9"] = ema_calc.ema_indicator()
+    df["RSI"] = RSIIndicator(close=df["close"], window=14).rsi()
+    df["EMA"] = EMAIndicator(close=df["close"], window=9).ema_indicator()
 
     price = df["close"].iloc[-1]
     rsi = df["RSI"].iloc[-1]
-    ema = df["EMA9"].iloc[-1]
+    ema = df["EMA"].iloc[-1]
 
-    # ४. स्मार्ट सिग्नल लॉजिक (Smart Buy/Sell Logic)
+    if pd.isna(rsi) or pd.isna(ema):
+        print(f"Indicator NaN for {symbol}")
+        return
+
     if rsi < 35:
-        signal = "🟢 STRONG BUY (Market Oversold)"
+        signal = "STRONG BUY (Market Oversold)"
     elif rsi > 65:
-        signal = "🔴 STRONG SELL (Market Overbought)"
+        signal = "STRONG SELL (Market Overbought)"
     elif price > ema and rsi > 50:
-        signal = "🟢 BULLISH BUY (Upward Trend)"
+        signal = "BULLISH BUY (Upward Trend)"
     elif price < ema and rsi < 50:
-        signal = "🔴 BEARISH SELL (Downward Trend)"
+        signal = "BEARISH SELL (Downward Trend)"
     else:
-        signal = "🟡 HOLD (Neutral Market)"
+        signal = "HOLD (Neutral Market)"
 
     msg = (
-        f"🤖 *Crypto Bot Alert*\n\n"
-        f"🪙 *Coin:* {symbol}\n"
-        f"💵 *Price:* ${price:,.2f}\n"
-        f"📊 *RSI:* {rsi:.2f}\n"
-        f"📈 *EMA (9):* ${ema:,.2f}\n\n"
-        f"🎯 *Signal:* {signal}"
+        f"*Crypto Bot Alert*\n\n"
+        f"*Coin:* {symbol}\n"
+        f"*Price:* ${price:,.2f}\n"
+        f"*RSI:* {rsi:.2f}\n"
+        f"*EMA (9):* ${ema:,.2f}\n"
+        f"*Signal:* {signal}"
     )
 
     print(msg)
@@ -82,4 +99,3 @@ def analyze_crypto(coin_id="bitcoin", symbol="BTC"):
 if __name__ == "__main__":
     analyze_crypto("bitcoin", "BTC")
     analyze_crypto("ethereum", "ETH")
-    
