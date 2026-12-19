@@ -7,15 +7,15 @@ import requests
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
-STATE_FILE = "state.json"
+STATE_FILE = "paper_state.json"
 INITIAL_BALANCE = 10000.0
 SL_PCT = 0.01       # 1.0% Stop Loss
 TP_PCT = 0.02       # 2.0% Take Profit
-RISK_ALLOC = 0.25   # 25% of balance per trade
+RISK_ALLOC = 0.25   # 25% of current balance per trade
 
 COINS = {
-    "BTC-USD": "bitcoin",
-    "ETH-USD": "ethereum",
+    "BTC-USD": {"cg_id": "bitcoin", "okx_inst": "BTC-USDT"},
+    "XAUT-USD": {"cg_id": "tether-gold", "okx_inst": "XAUT-USDT"},
 }
 
 
@@ -49,10 +49,21 @@ def load_state() -> dict:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict) and "balance" in data and "positions" in data:
+                    data.setdefault("realized_pnl", 0.0)
+                    data.setdefault("trades", 0)
+                    data.setdefault("wins", 0)
+                    data.setdefault("losses", 0)
                     return data
         except Exception as e:
             print(f"State load error, using default: {e}", flush=True)
-    return {"balance": INITIAL_BALANCE, "positions": {}}
+    return {
+        "balance": INITIAL_BALANCE,
+        "realized_pnl": 0.0,
+        "trades": 0,
+        "wins": 0,
+        "losses": 0,
+        "positions": {},
+    }
 
 
 def save_state(state: dict) -> None:
@@ -63,7 +74,7 @@ def save_state(state: dict) -> None:
         print(f"State save error: {e}", flush=True)
 
 
-def fetch_closes(cg_id: str) -> list[float]:
+def fetch_closes_coingecko(cg_id: str) -> list[float]:
     url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
     for attempt in range(2):
         try:
@@ -85,6 +96,34 @@ def fetch_closes(cg_id: str) -> list[float]:
     return []
 
 
+def fetch_closes_okx(inst_id: str) -> list[float]:
+    url = "https://www.okx.com/api/v5/market/candles"
+    try:
+        r = requests.get(
+            url,
+            params={"instId": inst_id, "bar": "1H", "limit": "200"},
+            timeout=20,
+        )
+        print(f"OKX {inst_id} status: {r.status_code}", flush=True)
+        r.raise_for_status()
+        rows = r.json().get("data", [])
+        # OKX returns newest first; candle[4] is close
+        closes = [float(row[4]) for row in reversed(rows) if len(row) >= 5]
+        return closes
+    except requests.RequestException as e:
+        print(f"OKX error for {inst_id}: {e}", flush=True)
+        return []
+
+
+def fetch_closes(cfg: dict) -> list[float]:
+    closes = fetch_closes_coingecko(cfg["cg_id"])
+    if closes:
+        return closes
+    if cfg.get("okx_inst"):
+        return fetch_closes_okx(cfg["okx_inst"])
+    return []
+
+
 def ema(values: list[float], period: int) -> list[float]:
     if len(values) < period:
         return []
@@ -100,8 +139,11 @@ def g_trend_signal(closes: list[float]) -> str:
     slow = ema(closes, 50)
     if len(fast) < 2 or len(slow) < 2:
         return "HOLD"
-    prev_diff = fast[-2] - slow[-2]
-    curr_diff = fast[-1] - slow[-1]
+    n = min(len(fast), len(slow))
+    fast_a = fast[-n:]
+    slow_a = slow[-n:]
+    prev_diff = fast_a[-2] - slow_a[-2]
+    curr_diff = fast_a[-1] - slow_a[-1]
     if prev_diff <= 0 and curr_diff > 0:
         return "BUY"
     if prev_diff >= 0 and curr_diff < 0:
@@ -112,12 +154,16 @@ def g_trend_signal(closes: list[float]) -> str:
 def main() -> None:
     state = load_state()
     balance = float(state.get("balance", INITIAL_BALANCE))
+    realized_pnl = float(state.get("realized_pnl", 0.0))
+    trades = int(state.get("trades", 0))
+    wins = int(state.get("wins", 0))
+    losses = int(state.get("losses", 0))
     positions = state.get("positions", {})
     if not isinstance(positions, dict):
         positions = {}
 
-    for symbol, cg_id in COINS.items():
-        closes = fetch_closes(cg_id)
+    for symbol, cfg in COINS.items():
+        closes = fetch_closes(cfg)
         if not closes:
             continue
         price = closes[-1]
@@ -150,17 +196,24 @@ def main() -> None:
                 pnl = (entry - price) * qty
 
             if exit_reason:
-                balance += pnl
+                balance = max(0.0, balance + pnl)
+                realized_pnl += pnl
+                trades += 1
+                if pnl >= 0:
+                    wins += 1
+                else:
+                    losses += 1
                 del positions[symbol]
                 sign = "+" if pnl >= 0 else ""
                 msg = (
                     f"[EXIT - {exit_reason}] {symbol}\n"
                     f"{side} | {entry:.2f} -> {price:.2f}\n"
-                    f"Net P&L: {sign}{pnl:.2f} | Bal: {balance:.2f}"
+                    f"Net P&L: {sign}{pnl:.2f} | Bal: {balance:.2f}\n"
+                    f"Total P&L: {'+' if realized_pnl >= 0 else ''}{realized_pnl:.2f} | W/L: {wins}/{losses}"
                 )
                 tg_send(msg)
 
-        if symbol not in positions and sig in ("BUY", "SELL"):
+        if symbol not in positions and sig in ("BUY", "SELL") and balance > 0:
             margin = balance * RISK_ALLOC
             qty = margin / price if price > 0 else 0.0
             if sig == "BUY":
@@ -186,6 +239,10 @@ def main() -> None:
             tg_send(msg)
 
     state["balance"] = round(balance, 2)
+    state["realized_pnl"] = round(realized_pnl, 2)
+    state["trades"] = trades
+    state["wins"] = wins
+    state["losses"] = losses
     state["positions"] = positions
     save_state(state)
 
