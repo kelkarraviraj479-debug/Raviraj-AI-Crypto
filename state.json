@@ -1,4 +1,7 @@
 {
-  "balance": 10000.0,
+  "wallets": {
+    "BTC-USD": { "balance": 6000.0, "realized_pnl": 0.0, "trades": 0, "wins": 0, "losses": 0 },
+    "XAUT-USD": { "balance": 4000.0, "realized_pnl": 0.0, "trades": 0, "wins": 0, "losses": 0 }
+  },
   "positions": {}
 }
