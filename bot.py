@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timezone
 import requests
 
@@ -23,33 +24,65 @@ def tg_send(text: str) -> None:
         print("Telegram configuration missing (check GitHub Secrets).", flush=True)
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    r = requests.post(
-        url,
-        json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
-        timeout=20,
-    )
-    print(f"Telegram status: {r.status_code} | {r.text[:160]}", flush=True)
+    for attempt in range(2):
+        try:
+            r = requests.post(
+                url,
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": text},
+                timeout=20,
+            )
+            print(f"Telegram status: {r.status_code} | {r.text[:160]}", flush=True)
+            if r.status_code == 200:
+                return
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(3)
+                continue
+            return
+        except requests.RequestException as e:
+            print(f"Telegram error (attempt {attempt + 1}): {e}", flush=True)
+            time.sleep(2)
 
 
 def load_state() -> dict:
     if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "balance" in data and "positions" in data:
+                    return data
+        except Exception as e:
+            print(f"State load error, using default: {e}", flush=True)
     return {"balance": INITIAL_BALANCE, "positions": {}}
 
 
 def save_state(state: dict) -> None:
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        print(f"State save error: {e}", flush=True)
 
 
 def fetch_closes(cg_id: str) -> list[float]:
     url = f"https://api.coingecko.com/api/v3/coins/{cg_id}/market_chart"
-    r = requests.get(url, params={"vs_currency": "usd", "days": "7"}, timeout=20)
-    print(f"CoinGecko {cg_id} status: {r.status_code}", flush=True)
-    r.raise_for_status()
-    prices = r.json().get("prices", [])
-    return [float(p[1]) for p in prices if len(p) >= 2]
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                url,
+                params={"vs_currency": "usd", "days": "7"},
+                timeout=20,
+            )
+            print(f"CoinGecko {cg_id} status: {r.status_code}", flush=True)
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(5)
+                continue
+            r.raise_for_status()
+            prices = r.json().get("prices", [])
+            return [float(p[1]) for p in prices if len(p) >= 2]
+        except requests.RequestException as e:
+            print(f"CoinGecko error for {cg_id} (attempt {attempt + 1}): {e}", flush=True)
+            time.sleep(2)
+    return []
 
 
 def ema(values: list[float], period: int) -> list[float]:
@@ -63,7 +96,6 @@ def ema(values: list[float], period: int) -> list[float]:
 
 
 def g_trend_signal(closes: list[float]) -> str:
-    # G-Trend (Length 50, Close) approximation using fast/slow EMA crossover
     fast = ema(closes, 12)
     slow = ema(closes, 50)
     if len(fast) < 2 or len(slow) < 2:
@@ -79,8 +111,10 @@ def g_trend_signal(closes: list[float]) -> str:
 
 def main() -> None:
     state = load_state()
-    balance = float(state["balance"])
-    positions = state["positions"]
+    balance = float(state.get("balance", INITIAL_BALANCE))
+    positions = state.get("positions", {})
+    if not isinstance(positions, dict):
+        positions = {}
 
     for symbol, cg_id in COINS.items():
         closes = fetch_closes(cg_id)
@@ -89,7 +123,6 @@ def main() -> None:
         price = closes[-1]
         sig = g_trend_signal(closes)
 
-        # 1. Check exit on open position
         if symbol in positions:
             pos = positions[symbol]
             side = pos["side"]
@@ -127,7 +160,6 @@ def main() -> None:
                 )
                 tg_send(msg)
 
-        # 2. Check new entry if flat
         if symbol not in positions and sig in ("BUY", "SELL"):
             margin = balance * RISK_ALLOC
             qty = margin / price if price > 0 else 0.0
